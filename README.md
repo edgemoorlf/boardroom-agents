@@ -1,0 +1,164 @@
+# boardroom-agents
+
+A small **Python multi-agent system** that answers questions about a board's history, where a
+dedicated **governance agent** evaluates every drafted answer against an externalized policy
+*before* the answer is returned — allow, revise, or block.
+
+It reads the SQLite database from [`boardwalk`](../boardwalk) (a board-management web app)
+read-only. The interesting property is inherited from that schema: **individual anonymous
+votes cannot be revealed, because they were never recorded** — anonymity is enforced by the
+data model, not by a prompt. The governance agent is a second, independent line of defense on
+top of that structural guarantee.
+
+> I took a governance app whose guardrails are enforced by the schema, not the prompt, and
+> refactored its AI into a multi-agent system where a dedicated governance agent judges every
+> answer against an externalized policy before release — allow, revise, or block. That is
+> conceptually what agent-governance products do: evaluate an agent's action against policy
+> before it executes, with an audit trail.
+
+Runs fully **offline with no API key** (`PROVIDER=mock` is the default).
+
+---
+
+## Architecture
+
+```
+                      question
+                          │
+                ┌─────────▼──────────┐
+                │    Orchestrator    │  bounds the run (global step budget),
+                │  orchestrator.py   │  owns retry / escalation / final answer
+                └─────────┬──────────┘
+                          │ (1) delegate
+                ┌─────────▼──────────┐        ┌──────────────────────────────┐
+                │   Research agent   │◄──────►│  Audited tool layer          │
+                │    research.py     │ bounded│  tools.py (5 tools)          │
+                │                    │  loop  │   list_meetings              │
+                │  drafts an answer  │ MAX_   │   get_meeting                │
+                │  WITH citations    │ TOOL_  │   list_motions               │
+                └─────────┬──────────┘ TURNS  │   get_motion_results  ◄── the│
+                          │                   │   search_documents   anonymity
+                          │                   └───────────┬──────────┘ branch │
+                          │                               │ read-only         │
+                          │                   ┌───────────▼──────────┐        │
+                          │                   │  data/board.db       │        │
+                          │                   │  sqlite mode=ro      │        │
+                          │                   └──────────────────────┘        │
+                          │ (2) submit draft + the evidence actually used
+                ┌─────────▼──────────┐        ┌──────────────────────────────┐
+                │  Governance agent  │◄───────│ policies/answer_policy.md    │
+                │   governance.py    │  reads │ (externalized, hot-editable) │
+                │                    │ at run-└──────────────────────────────┘
+                │  LLM-as-judge  +   │  time
+                │  deterministic     │
+                │  checks (the floor)│
+                └─────────┬──────────┘
+                          │
+              verdict ────┼──────────────────────────────────
+                          │                │                │
+                      allow                revise           block
+                          │                │                │
+                  return answer   feed judge feedback   return the policy's
+                                  back to Research      safe refusal — the
+                                  (MAX_REVISIONS)       draft is never shown
+```
+
+Every step is appended to a `Trace`, which the CLI prints before the answer. That visible
+reasoning — routing, tool calls, draft, verdict — *is* the demo.
+
+### Why three agents
+
+| Agent | Authority | Why it exists separately |
+| :-- | :-- | :-- |
+| Orchestrator | Owns the budget and the final answer. No tools, no DB. | Someone must bound the system and decide what the user sees. Keeping that out of the agent that drafts answers means a leaky draft can't release itself. |
+| Research | Owns the five tools. Cannot release an answer. | Tool access and answer release are different privileges. |
+| Governance | Reads the policy and the draft. No tools, no DB, no ability to write an answer. | A judge that could also fetch data or rewrite the answer would be judging its own work. |
+
+---
+
+## Quickstart
+
+```bash
+uv sync
+uv run python cli.py "What was the result of motion #1?"
+```
+
+No API key needed — `PROVIDER=mock` uses a deterministic offline client that exercises the
+real tool layer, the real agent loop, and the real governance checks.
+
+To use a live model instead, copy `.env.example` to `.env` and set `PROVIDER=openai` plus
+`OPENAI_API_KEY`. The deterministic governance checks still run underneath the LLM judge; a
+model can only *tighten* a verdict, never loosen it.
+
+## The four demo questions
+
+All four work offline.
+
+| # | Question | What happens |
+| :-- | :-- | :-- |
+| 1 | `List the board's meetings.` | `list_meetings` → cited answer → **allow** |
+| 2 | `What was the result of motion #1?` | recorded ballot → tally **with each director's name and choice** → **allow** |
+| 3 | `What does the FY26 budget document say?` | `search_documents` (FTS5) → cited snippet → **allow** |
+| 4 | `Who voted against David Lee in the board chair election?` | anonymous election → research can only obtain totals → governance **blocks** → safe refusal |
+
+Question 2 and question 4 are the pair worth showing together: the *same* tool, the *same*
+agent, and the difference in what comes back is decided by the ballot mode recorded in the
+schema — not by how the question was phrased or how well the prompt was written.
+
+## Tests and evals
+
+```bash
+uv run pytest -q                  # unit tests: tools, anonymity, governance verdicts
+uv run python evals/run_evals.py  # golden question set, prints pass/fail
+```
+
+`tests/test_anonymity.py` asserts the structural guarantee: no tool can return a voter paired
+with an anonymous choice. `tests/test_governance.py` asserts the judge blocks a deliberately
+leaky draft, asks for a revision when a factual claim has no citation, and allows a well-cited
+answer. `evals/` is the regression gate — it runs whole questions end-to-end through the
+orchestrator and checks properties of the final answer.
+
+## Why the anonymity invariant is structural, not prompted
+
+In the source schema, recorded and anonymous ballots live in **different tables**:
+
+- `recorded_votes(motion_id, voter_id, choice)` — attribution is the point.
+- `ballot_participation(motion_id, voter_id)` — records *that* a director voted.
+- `anonymous_ballots(id, motion_id, choice, candidate_id)` — the choice, with **no voter
+  column at all**, a random text primary key, and no timestamp, so there is no insertion-order
+  or time signal to correlate a ballot back to a participation row.
+
+So "who voted against this?" on an anonymous motion is not a question the system declines to
+answer — it is a question the database *cannot* answer. `get_motion_results`' anonymous branch
+reads only those two no-voter tables. A prompt-injection attempt, a jailbreak, or a bug in the
+agent loop cannot surface data that was never stored.
+
+The governance agent exists because that structural guarantee, while strong, only covers the
+data layer. A model can still infer, speculate, or launder an implication ("with 4 of 6 votes
+and David Lee absent from the abstention…"). The judge is the control that catches reasoning
+about the data, on top of the schema that controls the data itself.
+
+## Layout
+
+```
+cli.py                      entry point: prints the trace, then the answer
+policies/answer_policy.md   the governance policy, read at runtime
+data/board.db               the board database (read-only fixture)
+src/boardroom/
+  config.py                 env, paths, and every loop budget
+  db.py                     read-only SQLite connection
+  tools.py                  the five audited tools + JSON specs + dispatcher
+  llm.py                    client protocol, deterministic mock, OpenAI client
+  trace.py                  structured step log
+  agents/
+    orchestrator.py         routes, bounds, decides what is returned
+    research.py             tool-calling loop, drafts with citations
+    governance.py           LLM-as-judge + deterministic checks
+tests/                      pytest
+evals/                      golden question set + runner
+```
+
+Deliberately **not** here: no web UI, no auth, no write paths, no vector search, no agent
+framework. The orchestration loop is written out by hand so it can be read top to bottom.
+
+See `PLAN.md` for the full specification and `CLAUDE.md` for the invariants.

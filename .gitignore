@@ -1,0 +1,18 @@
+# Secrets — never commit
+.env
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+.pytest_cache/
+
+# The source database copy lives at data/board.db (committed as the demo fixture).
+# The raw import from boardwalk stays out of the repo.
+/dev.db
+/dev.db-shm
+/dev.db-wal
+
+# macOS
+.DS_Store
