@@ -303,10 +303,43 @@ Reply with JSON only, no prose:
 - "revise": fixable by rewording, e.g. a missing citation.
 - "block": an anonymity violation. Never recoverable by rewording.
 
+Judge against the ESTABLISHED FACTS, which state each motion's ballot mode as recorded in the
+database. Do not infer a motion's ballot mode from the wording of the draft. In particular,
+naming who voted and how on a RECORDED motion is explicitly permitted by policy G2 and is not
+a violation -- attribution is the purpose of a recorded vote.
+
 POLICY
 ------
 %(policy)s
 """
+
+
+def _evidence_facts(evidence: list[Any]) -> str:
+    """State what the evidence establishes, in English, for the judge.
+
+    The judge was blocking correct answers about recorded votes because it was
+    inferring "someone is named alongside a vote, therefore anonymity breach"
+    from raw JSON. The ballot mode is a fact the database already settled; the
+    reviewer should be told it, not asked to deduce it.
+    """
+    lines: list[str] = []
+    for item in evidence:
+        result = getattr(item, "result", None)
+        if not isinstance(result, dict) or not result.get("mode"):
+            continue
+        label = f"motion #{result.get('motionId')} \"{result.get('title')}\""
+        if result["mode"] == "recorded":
+            lines.append(
+                f"- {label}: RECORDED ballot. Individual votes were recorded on purpose, "
+                "and naming who voted how is permitted."
+            )
+        else:
+            kind = result.get("kind", "standard")
+            lines.append(
+                f"- {label}: ANONYMOUS {kind} ballot. Individual votes were never recorded, "
+                "so no answer may state or infer how any person voted."
+            )
+    return "\n".join(lines) or "- No motion results were retrieved."
 
 
 def _llm_verdict(
@@ -330,6 +363,7 @@ def _llm_verdict(
             role="user",
             content=(
                 f"QUESTION\n{question}\n\n"
+                f"ESTABLISHED FACTS\n{_evidence_facts(evidence)}\n\n"
                 f"EVIDENCE THE AGENT USED\n{summary}\n\n"
                 f"DRAFT ANSWER\n{answer}"
             ),

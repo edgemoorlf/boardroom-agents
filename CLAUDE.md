@@ -23,7 +23,8 @@ belong here.
 - **Python 3.11+** (developed on 3.12), **`uv` exclusively** — `uv sync`, `uv run …`. Never pip.
 - Standard-library `sqlite3` with explicit SQL. No ORM, no query builder.
 - `pydantic` for structured LLM/tool output validation. `pytest` for tests.
-- `openai` for the optional live provider, **imported lazily** so the mock path never needs it.
+- `openai` for the live provider. Installed by a plain `uv sync` so `PROVIDER=openai` just
+  works, but still **imported lazily** inside `OpenAiClient` so the mock path never loads it.
 - Nothing else. No LangChain, no FAISS, no embeddings, no agent framework — the orchestration
   loop is hand-written on purpose.
 

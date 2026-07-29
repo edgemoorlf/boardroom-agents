@@ -87,8 +87,14 @@ No API key needed — `PROVIDER=mock` uses a deterministic offline client that e
 real tool layer, the real agent loop, and the real governance checks.
 
 To use a live model instead, copy `.env.example` to `.env` and set `PROVIDER=openai` plus
-`OPENAI_API_KEY`. The deterministic governance checks still run underneath the LLM judge; a
-model can only *tighten* a verdict, never loosen it.
+`OPENAI_API_KEY` (`uv sync` already installed the SDK). The deterministic governance checks
+still run underneath the LLM judge; a model can only *tighten* a verdict, never loosen it.
+
+The judge is told each motion's ballot mode as an **established fact** rather than being left
+to infer it from the evidence JSON. Without that it reads "a person is named next to a vote"
+as an anonymity breach and blocks correct answers about *recorded* votes — where attribution
+is the entire point. Facts the database has already settled should be stated to a reviewer,
+not deduced by one.
 
 ## The four demo questions
 

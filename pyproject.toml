@@ -5,12 +5,11 @@ description = "Multi-agent board-records assistant with a governance agent that 
 requires-python = ">=3.11"
 dependencies = [
     "pydantic>=2.7",
+    # The live provider. Still imported lazily inside OpenAiClient, so the
+    # default PROVIDER=mock path never loads it -- but installed by a plain
+    # `uv sync`, so setting PROVIDER=openai just works.
+    "openai>=1.40",
 ]
-
-[project.optional-dependencies]
-# The live provider. The default PROVIDER=mock path never imports this, so the
-# CLI, tests, and evals all run without it installed.
-openai = ["openai>=1.40"]
 
 [dependency-groups]
 dev = ["pytest>=8.0"]

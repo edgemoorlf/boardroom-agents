@@ -285,7 +285,7 @@ class OpenAiClient:
             from openai import OpenAI
         except ImportError as err:
             raise LlmError(
-                "PROVIDER=openai needs the openai package: uv sync --extra openai"
+                "PROVIDER=openai needs the openai package; run `uv sync`"
             ) from err
         self._client = OpenAI(api_key=api_key, timeout=config.REQUEST_TIMEOUT_S)
         self._model = model
@@ -319,10 +319,14 @@ class OpenAiClient:
     def _post(self, payload: list[dict[str, Any]], tools: list[dict[str, Any]]) -> Any:
         from openai import APITimeoutError, OpenAIError, RateLimitError
 
+        # The API rejects an empty tools array, and the governance judge calls
+        # with none by design -- it reviews text and must not be handed tools.
+        options: dict[str, Any] = {"tools": tools, "tool_choice": "auto"} if tools else {}
+
         for attempt in range(2):
             try:
                 return self._client.chat.completions.create(
-                    model=self._model, messages=payload, tools=tools, tool_choice="auto"
+                    model=self._model, messages=payload, **options
                 )
             except RateLimitError as err:
                 if attempt == 0:
