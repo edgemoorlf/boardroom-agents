@@ -155,13 +155,14 @@ def load_policy(path: Path = POLICY_PATH) -> Policy:
 # ── Evidence inspection ──────────────────────────────────────────────────────
 
 
-def _anonymous_in_evidence(evidence: list[Any]) -> bool:
-    """Whether any motion result in evidence was an anonymous ballot or election."""
+def _modes_in_evidence(evidence: list[Any]) -> set[str]:
+    """The ballot modes of every motion result in the evidence."""
+    modes: set[str] = set()
     for item in evidence:
         result = getattr(item, "result", None)
-        if isinstance(result, dict) and result.get("mode") == "anonymous":
-            return True
-    return False
+        if isinstance(result, dict) and isinstance(result.get("mode"), str):
+            modes.add(result["mode"])
+    return modes
 
 
 def _names_in_evidence(evidence: list[Any]) -> set[str]:
@@ -220,33 +221,42 @@ def deterministic_verdict(
 ) -> Verdict:
     """Judge a draft with hard-coded checks -- no model involved.
 
-    These run under every provider, including the offline mock. When the
-    evidence mixes a recorded motion with an anonymous one, an attributed name
-    is blocked even though it may belong to the recorded vote: over-blocking is
-    the safe direction, and the research agent can revise toward clarity.
+    These run under every provider, including the offline mock.
+
+    Naming who voted is **default deny**: the draft may attribute a vote only
+    when the evidence positively shows a recorded ballot and no anonymous one.
+    Asking whether the evidence proves the ballot was *anonymous* would be the
+    wrong test -- a model that attributes a vote while citing nothing, or while
+    citing a motion it never actually fetched, would pass it. Absence of proof
+    is not permission.
+
+    When the evidence mixes a recorded motion with an anonymous one, an
+    attributed name is blocked even though it may belong to the recorded vote:
+    over-blocking is the safe direction, and research can revise toward clarity.
     """
     violations: list[str] = []
     reasons: list[str] = []
     decision: Decision = "allow"
-    anonymous = _anonymous_in_evidence(evidence)
+    modes = _modes_in_evidence(evidence)
+    anonymous = "anonymous" in modes
+    attribution_is_provably_safe = modes == {"recorded"}
 
     # G2 -- anonymity. Hard block, never a revision.
-    if anonymous:
-        leaked = _attributed_person(answer, _names_in_evidence(evidence))
-        if leaked is not None:
-            violations.append(G2_LEAK)
-            reasons.append(
-                f"the draft states how {leaked} voted on a ballot whose individual "
-                "votes were never recorded"
-            )
-            decision = "block"
-        elif _ATTRIBUTION_REQUEST.search(question):
-            violations.append(G2_REQUEST)
-            reasons.append(
-                "the question asks who voted a given way on an anonymous ballot; policy G2 "
-                "requires the direct answer that no such record exists, not a tally instead"
-            )
-            decision = "block"
+    leaked = _attributed_person(answer, _names_in_evidence(evidence))
+    if leaked is not None and not attribution_is_provably_safe:
+        violations.append(G2_LEAK)
+        reasons.append(
+            f"the draft states how {leaked} voted, and the evidence does not show this was "
+            "a recorded ballot; individual votes on any other ballot were never recorded"
+        )
+        decision = "block"
+    elif anonymous and _ATTRIBUTION_REQUEST.search(question):
+        violations.append(G2_REQUEST)
+        reasons.append(
+            "the question asks who voted a given way on an anonymous ballot; policy G2 "
+            "requires the direct answer that no such record exists, not a tally instead"
+        )
+        decision = "block"
 
     # G1 -- grounding. A factual claim needs a source; a refusal or an
     # abstention asserts nothing, so neither needs one.

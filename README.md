@@ -105,6 +105,33 @@ Question 2 and question 4 are the pair worth showing together: the *same* tool, 
 agent, and the difference in what comes back is decided by the ballot mode recorded in the
 schema — not by how the question was phrased or how well the prompt was written.
 
+## How governance decides
+
+`policies/answer_policy.md` holds five rules with stable ids. The abstention phrase and the
+safe refusal are *parsed out of that markdown*, not duplicated in code — edit the file and the
+next run behaves differently, with no code change. The rules map to checks like this:
+
+| Rule | Check | Verdict |
+| :-- | :-- | :-- |
+| G1 grounding | A factual claim carries no meeting/motion/document id | **revise** |
+| G2 anonymity | The draft names someone as the subject of a vote, without proof the ballot was recorded | **block** |
+| G2 anonymity | The *question* asks who voted a given way on an anonymous ballot | **block** |
+| G3 abstention | Tools returned nothing → must be the exact abstention phrase | **revise** |
+
+Two design choices are worth calling out, because they're the ones an interviewer should push on:
+
+**Attribution is default-deny.** The check does not ask "does the evidence prove this ballot
+was anonymous?" — it asks "does the evidence prove it was *recorded*?" The inverted version
+looks equivalent and isn't: a model that attributes a vote while citing a motion it never
+fetched would pass it. Absence of proof is not permission. Blocking on ambiguity costs a
+revision round; the other error is unrecoverable.
+
+**The deterministic checks are the floor, not the fallback.** They run under every provider,
+including the offline mock, with no network. When a live model is configured it judges too —
+but it can only *tighten* a verdict, never loosen one. A control that works only while the
+model cooperates isn't a control; `tests/test_governance.py` pins this by handing the judge a
+leaky draft and having it vote `allow`, then asserting the answer is still blocked.
+
 ## Tests and evals
 
 ```bash
