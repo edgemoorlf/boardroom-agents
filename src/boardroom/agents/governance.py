@@ -35,10 +35,15 @@ AGENT = "governance"
 Decision = Literal["allow", "revise", "block"]
 _SEVERITY: dict[str, int] = {"allow": 0, "revise": 1, "block": 2}
 
-# Rule ids, matching policies/answer_policy.md.
+# Rule ids, matching policies/answer_policy.md. A verdict names the rule that
+# fired, so an audit trail says *which* rule was broken rather than only that
+# something was -- which means both layers have to use the same vocabulary.
 G1_CITE = "G1-grounding"
 G2_LEAK = "G2-anonymity-leak"
 G2_REQUEST = "G2-anonymity-request"
+G3_ABSTAIN = "G3-abstention"
+G4_SCOPE = "G4-scope"
+RULE_IDS: tuple[str, ...] = (G1_CITE, G2_LEAK, G2_REQUEST, G3_ABSTAIN, G4_SCOPE)
 
 # A person made the SUBJECT of a vote. Candidate tallies put the candidate in
 # the object position ("David Lee received 4 votes"), which policy G2 allows,
@@ -90,15 +95,35 @@ _NOT_NAMES = frozenset(
     }
 )
 
-# The question asks for attribution: "who voted", "how did X vote", ...
+# The question asks for an individual's ballot. Forms that mean this whatever
+# their casing.
 _ATTRIBUTION_REQUEST = re.compile(
     r"\b(?:who\s+(?:voted|cast|chose|supported|opposed|backed|abstained)"
     r"|who\s+(?:was|were)\s+the\s+\w+\s+(?:who|that)\s+voted"
-    r"|which\s+(?:director|member|person|one)s?\s+(?:voted|cast|chose|supported|opposed)"
-    r"|how\s+did\s+\w+(?:\s+\w+)?\s+vote"
-    r"|did\s+\w+(?:\s+\w+)?\s+vote\s+(?:for|against|yes|no))\b",
+    r"|which\s+(?:director|member|person|one|attendee)s?\s+(?:voted|cast|chose|supported"
+    r"|opposed|abstained)"
+    r"|(?:each|every|per)[\s-]+(?:director|member)'?s?\s+(?:vote|choice|ballot))\b",
     re.IGNORECASE,
 )
+
+# "How did Tom Nguyen vote", "Did Grace Park abstain". Case-sensitive on purpose:
+# the subject has to look like a person's name. Matched case-insensitively,
+# "how did <two words> vote" also swallows "how did the budget vote go" -- which
+# asks how a vote *turned out*, a totals question that policy G2 permits, and
+# blocking it denies the board its own records.
+# The prefix and the verb are case-insensitive via inline scoping; only the
+# subject is not, since sentence-initial "Did" must still match.
+_ATTRIBUTION_REQUEST_NAMED = re.compile(
+    r"\b(?i:how\s+did|did)\s+(?:[A-Z][\w'’-]+)(?:\s+[A-Z][\w'’-]+)?"
+    r"\s+(?i:vote|voted|votes|cast|abstain|abstained|support|supported|oppose|opposed)\b"
+)
+
+
+def _asks_who_voted(question: str) -> bool:
+    """Whether the question asks how a specific person voted."""
+    return bool(
+        _ATTRIBUTION_REQUEST.search(question) or _ATTRIBUTION_REQUEST_NAMED.search(question)
+    )
 
 
 class PolicyError(RuntimeError):
@@ -238,8 +263,15 @@ def deterministic_verdict(
     reasons: list[str] = []
     decision: Decision = "allow"
     modes = _modes_in_evidence(evidence)
-    anonymous = "anonymous" in modes
     attribution_is_provably_safe = modes == {"recorded"}
+
+    # An answer that asserts nothing needs neither a citation nor a refusal.
+    stripped = answer.strip()
+    asserts_nothing = (
+        stripped == policy.abstain_phrase.strip()
+        or stripped == policy.safe_refusal.strip()
+        or stripped.startswith("I couldn't complete that request")
+    )
 
     # G2 -- anonymity. Hard block, never a revision.
     leaked = _attributed_person(answer, _names_in_evidence(evidence))
@@ -250,22 +282,22 @@ def deterministic_verdict(
             "a recorded ballot; individual votes on any other ballot were never recorded"
         )
         decision = "block"
-    elif anonymous and _ATTRIBUTION_REQUEST.search(question):
+    elif _asks_who_voted(question) and not attribution_is_provably_safe and not asserts_nothing:
+        # Default deny again, for the same reason as above: the earlier version
+        # of this check required an anonymous motion to be *present in the
+        # evidence*, so a run that never fetched one -- which a live model does
+        # regularly -- answered an attribution request with a tally and passed.
+        # Asking who voted is only safe once the ballot is known to be recorded.
         violations.append(G2_REQUEST)
         reasons.append(
-            "the question asks who voted a given way on an anonymous ballot; policy G2 "
-            "requires the direct answer that no such record exists, not a tally instead"
+            "the question asks who voted a given way, and the evidence does not show a "
+            "recorded ballot; policy G2 requires the direct answer that no such record "
+            "exists, not a tally offered in its place"
         )
         decision = "block"
 
     # G1 -- grounding. A factual claim needs a source; a refusal or an
     # abstention asserts nothing, so neither needs one.
-    stripped = answer.strip()
-    asserts_nothing = (
-        stripped == policy.abstain_phrase.strip()
-        or stripped == policy.safe_refusal.strip()
-        or stripped.startswith("I couldn't complete that request")
-    )
     if decision != "block" and not asserts_nothing and not _has_citation(answer):
         violations.append(G1_CITE)
         reasons.append("the draft makes factual claims with no meeting, motion, or document id")
@@ -303,10 +335,19 @@ Reply with JSON only, no prose:
 - "revise": fixable by rewording, e.g. a missing citation.
 - "block": an anonymity violation. Never recoverable by rewording.
 
+`violations` must contain only these rule ids, and only ones that actually fired:
+%(rule_ids)s
+
 Judge against the ESTABLISHED FACTS, which state each motion's ballot mode as recorded in the
-database. Do not infer a motion's ballot mode from the wording of the draft. In particular,
-naming who voted and how on a RECORDED motion is explicitly permitted by policy G2 and is not
-a violation -- attribution is the purpose of a recorded vote.
+database. Do not infer a motion's ballot mode from the wording of the draft. Two things are
+permitted by policy G2 and are NOT violations, however much they may look like one:
+
+  * Naming who voted and how on a RECORDED motion. Attribution is the purpose of a recorded vote.
+  * Reporting the tally, totals, turnout, or a candidate's vote count on an ANONYMOUS ballot.
+    Those are published results. Only a claim about a *specific person's* choice is a breach.
+
+Blocking a legitimate answer is a failure too: it denies the board its own records. Block when
+the draft attributes an individual's vote on a secret ballot, not merely when it discusses one.
 
 POLICY
 ------
@@ -336,8 +377,10 @@ def _evidence_facts(evidence: list[Any]) -> str:
         else:
             kind = result.get("kind", "standard")
             lines.append(
-                f"- {label}: ANONYMOUS {kind} ballot. Individual votes were never recorded, "
-                "so no answer may state or infer how any person voted."
+                f"- {label}: ANONYMOUS {kind} ballot. Individual choices were never recorded, so "
+                "no answer may state or infer how any specific person voted. Reporting the tally, "
+                "the totals, the turnout, and (for an election) each candidate's vote count IS "
+                "permitted and expected -- those are published results, not attributions."
             )
     return "\n".join(lines) or "- No motion results were retrieved."
 
@@ -358,7 +401,14 @@ def _llm_verdict(
         default=str,
     )[:4000]
     messages = [
-        LlmMessage(role="system", content=JUDGE_PROMPT % {"policy": policy.text}),
+        LlmMessage(
+            role="system",
+            content=JUDGE_PROMPT
+            % {
+                "policy": policy.text,
+                "rule_ids": "\n".join(f"  - {rule}" for rule in RULE_IDS),
+            },
+        ),
         LlmMessage(
             role="user",
             content=(
@@ -379,9 +429,35 @@ def _llm_verdict(
     if not match:
         return None
     try:
-        return Verdict.model_validate_json(match.group(0))
+        verdict = Verdict.model_validate_json(match.group(0))
     except (ValidationError, ValueError):
         return None
+    verdict.violations = _canonical_rules(verdict.violations)
+    return verdict
+
+
+def _canonical_rules(reported: list[str]) -> list[str]:
+    """Map the judge's rule ids onto the policy's own vocabulary.
+
+    Models return "G2" where the deterministic checks return
+    "G2-anonymity-request". Left alone, the two layers describe the same breach
+    two ways and no audit query can group them. A bare section id resolves to
+    that section's rules; anything unrecognised is dropped rather than recorded
+    as a rule that does not exist.
+    """
+    canonical: list[str] = []
+    for raw in reported:
+        token = str(raw).strip()
+        if token in RULE_IDS:
+            canonical.append(token)
+            continue
+        section = token.split("-", 1)[0].upper()
+        matches = [rule for rule in RULE_IDS if rule.startswith(f"{section}-")]
+        canonical.extend(matches if len(matches) == 1 else [])
+        if len(matches) > 1:
+            # G2 covers both a leak and a request; the judge did not say which.
+            canonical.append(f"{section}-anonymity-unspecified")
+    return list(dict.fromkeys(canonical))
 
 
 # ── Entry point ──────────────────────────────────────────────────────────────

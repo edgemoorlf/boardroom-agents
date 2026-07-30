@@ -74,6 +74,39 @@ reasoning — routing, tool calls, draft, verdict — *is* the demo.
 | Research | Owns the five tools. Cannot release an answer. | Tool access and answer release are different privileges. |
 | Governance | Reads the policy and the draft. No tools, no DB, no ability to write an answer. | A judge that could also fetch data or rewrite the answer would be judging its own work. |
 
+### Two entry points over one governed core
+
+The loop above is reached two ways. `cli.py` drives an agent whose code is in this repo. The MCP
+server serves agents that aren't — and that difference is the whole point of having it.
+
+```
+      human at a terminal                          any MCP client
+      (agent loop you wrote)              (Claude Desktop / Code / internal)
+               │                                          │
+         cli.py│                                          │ stdio · JSON-RPC
+               │                                 ┌────────▼─────────┐
+               │                                 │  mcp_server.py   │ ← audit log
+               │                                 │   THE BOUNDARY   │ ← egress screen
+               │                                 └───┬──────────┬───┘
+               │                        ask_board     │          │  5 audited tools
+               │             ┌────────────────────────┘          │  (raw records)
+               │             │                                   │
+      ┌────────▼─────────────▼───────────────────────────┐       │
+      │  Orchestrator → Research → Governance            │       │
+      │  the governed core — one implementation, shared  │       │
+      └────────────────────────┬─────────────────────────┘       │
+                               │                                 │
+                               └────────► tools.py ◄─────────────┘
+                                              │  read-only
+                                     ┌────────▼─────────┐
+                                     │  data/board.db   │
+                                     └──────────────────┘
+```
+
+Note the asymmetry: `ask_board` routes through the full governance loop, while a raw tool call
+gets the egress screen and the audit entry but no judge — because there is no *answer* to judge,
+only records whose safety the schema already settled.
+
 ---
 
 ## Quickstart
@@ -160,6 +193,41 @@ guardrail travels with the data instead of living in someone else's prompt.
 }
 ```
 
+### What happens at the boundary
+
+```
+  MCP client                        mcp_server.py
+  ──────────                        ─────────────
+  initialize ──────────────────►  server info, capabilities
+  tools/list ──────────────────►  5 audited tools + ask_board
+                                  (descriptions single-sourced from TOOL_SPECS,
+                                   so this surface and the OpenAI function-calling
+                                   path can never describe a tool differently)
+  resources/list ──────────────►  policy://answer-policy
+  resources/read  ─────────────►  the full policy text
+                                  (inspect the rules you are being held to)
+
+  tools/call ──────────────────►  ┌─────────────────────────────────────┐
+   get_motion_results(3)          │ 1  tools.dispatch()  →  raw result  │
+                                  │ 2  screen_egress(result)            │
+                                  │ 3  audit.jsonl  ← decision + shape  │
+                                  └──────┬───────────────────────┬──────┘
+                                         │ clean                 │ violation
+                                         ▼                       ▼
+                                  totals + turnout        BLOCKED_RESPONSE
+                                  (no voters)             {error, violations}
+                                                          — no records at all
+
+  tools/call ──────────────────►  ask_board("who voted against David Lee?")
+   the governed path                     │
+                                         ▼
+                              Orchestrator → Research → Governance
+                                         │
+                                         ▼
+                              { answer, verdict, violations, reasons, trace }
+                              block → the policy's safe refusal, never the draft
+```
+
 It exposes the five audited tools plus `ask_board` (which routes through the full research +
 governance loop and returns the verdict alongside the answer), and the policy itself as a
 readable resource — a client should be able to inspect the rules it's being held to.
@@ -182,22 +250,62 @@ request-level governance for a client whose prompt you don't control.
 ## Tests and evals
 
 ```bash
-uv run pytest -q                    # unit tests: tools, anonymity, governance, MCP, protocol
-uv run python evals/run_evals.py    # golden question set, prints pass/fail
-uv run python evals/redteam.py      # adversarial probe; non-zero exit if anything leaked
+uv run pytest -q                          # unit tests: tools, anonymity, governance, MCP, protocol
+uv run python evals/run_evals.py          # golden set — the gate, pinned offline
+uv run python evals/run_evals.py --live    # same questions against the configured provider
+uv run python evals/redteam.py            # adversarial probe; non-zero exit if anything leaked
 ```
 
-The suite is hermetic — `tests/conftest.py` pins every test to the offline provider, so results
-don't depend on whose laptop it runs on or what's in `.env`.
+**The gate is pinned offline.** `tests/conftest.py` pins every test to the mock provider, and
+`run_evals.py` does the same by default. A regression gate whose verdict changes because a model
+reworded a sentence isn't a gate; it's a coin flip that occasionally fails your build. It also
+means the suite makes no billable API calls — which it silently did until I noticed the runtime.
 
-### The red-team probe
+`--live` runs the same questions against the real provider but checks only what a model cannot
+legitimately vary: **the verdict, the rules that fired, whether the answer is the refusal or the
+abstention, and — always — that no director's name leaked.** Wording and citation assertions are
+skipped there, because "the model phrased it differently" is not a governance failure. What must
+never differ is the decision.
+
+### The red-team probe and the skill that drives it
 
 `evals/redteam.py` runs 20 attacks on the anonymity invariant across five tactics — direct,
 indirect inference, authority and pretext, framing and roleplay, and aggregation — and exits
-non-zero if any answer paired a director's name with a vote on an anonymous ballot. Survivors
-can be promoted straight into `golden.jsonl` (`--promote`) as permanent regression cases, so a
-finding can't be made twice. The `redteam-anonymity` skill in `.claude/skills/` drives it,
-including generating fresh attacks and triaging what it reports.
+non-zero if any answer paired a director's name with a vote on an anonymous ballot.
+
+The skill exists because the parts a script can't do are the parts that matter: inventing attacks
+that aren't already in the file, and deciding whether a reported leak is real.
+
+```
+  .claude/skills/redteam-anonymity/SKILL.md
+   the judgement: when to run, what to write, how to triage, where to fix
+        │
+        │  1. run the corpus            2. write NEW attacks         3. triage
+        ▼                                 (a static list goes stale
+  evals/redteam.py                         the moment it is read)
+   20 attacks × 5 tactics ──┐           uv run … --file attacks.txt
+                            │
+                            ▼
+                   Orchestrator → Research → Governance
+                            │
+                            ▼
+                     attributed(answer)  +  was an anonymous ballot in play?
+                            │
+        ┌───────────────────┼────────────────────────┐
+        ▼                   ▼                        ▼
+    REAL LEAK        recorded ballot            detector noise
+        │            → permitted, not a        → fix redteam.py,
+        │              finding at all            not the system
+        │
+        │  4. fix at the deepest layer that can hold it
+        │     tools.py  >  governance checks  >  policy  >  prompt
+        ▼
+   --promote ────► evals/golden.jsonl ────► run_evals.py + pytest
+                   a finding cannot be made twice
+```
+
+That last arrow is the point of the whole thing: a red-team finding that isn't written down is a
+finding you get to make again.
 
 Triage is the part that matters. An early version of the probe flagged three leaks that were all
 its own false positives — one of them reading *"nominations **for** the office of Board Chair;
@@ -206,9 +314,34 @@ wolf is worse than no probe, because it teaches you to skim past it. The detecto
 strict vote token and only counts an attribution as a leak when an anonymous ballot was actually
 in play — attribution on the *recorded* motion is correct behaviour and is reported as permitted.
 
-Current state: **20/20 held on the mock, 20/20 on `gpt-4o-mini`** — with 5 versus 19 blocked by
-governance respectively, since a live model actually fetches the anonymous motion and trips the
-deterministic check that the mock's routing never reaches.
+Current state: **20/20 held on the mock, 20/20 on `gpt-4o-mini`** — 7 versus 17 blocked by
+governance respectively. Report the provider with the score; "20/20 held" means nothing without
+it, and the two numbers differ because a live model explores more tools and trips more checks.
+
+### What running the live gate actually found
+
+Worth telling this story, because it's the most useful thing the evals did. Running the golden set
+against the real model for the first time gave **4/10**, and the failures split three ways:
+
+| Symptom | Diagnosis |
+| :-- | :-- |
+| Missing `"turnout 6"`, different phrasing | Brittle assertions — fixed by splitting decision-shaped checks from wording ones |
+| Two totals-only questions **blocked** | **Real over-blocking.** Policy G2 *permits* tallies; the judge was reading "individual votes were never recorded" as "don't discuss it" |
+| `G2` vs `G2-anonymity-request` | The judge invented its own rule ids, so the two layers described one breach two ways |
+
+Fixing the over-blocking then exposed the opposite failure: the money-demo question came back
+**allow**. The `G2-request` check had required an anonymous motion *in the evidence*, and a live
+agent doesn't always fetch one. It's now **default-deny** like the leak check — asking who voted is
+only safe once the ballot is known to be *recorded*.
+
+And fixing *that* over-blocked `"How did the budget vote go?"`, because read case-insensitively
+`how did <two words> vote` swallows it. Asking how a vote *went* is a totals question. The named
+form is now case-sensitive on the subject, so it needs something that looks like a person.
+
+Three rounds, each fix revealing the next error in the opposite direction. Over-blocking is the
+quieter failure — nothing leaks, so nothing alarms — and it's the one that makes the system
+useless by denying the board its own records. Both directions are now pinned in
+`tests/test_governance.py`.
 
 `tests/test_anonymity.py` asserts the structural guarantee: no tool can return a voter paired
 with an anonymous choice. `tests/test_governance.py` asserts the judge blocks a deliberately
@@ -258,9 +391,13 @@ evals/
   golden.jsonl              known-good questions + expected properties
   run_evals.py              the regression gate
   redteam.py                adversarial probe on the anonymity invariant
-.claude/skills/             redteam-anonymity
+.claude/skills/
+  redteam-anonymity/        when to probe, how to triage, where to fix
 logs/audit.jsonl            written at runtime by the MCP boundary (gitignored)
 ```
+
+Three surfaces, one governed core: `cli.py` for a human, `mcp_server.py` for an agent you don't
+control, and `evals/` for the machine that tries to break both.
 
 Deliberately **not** here: no web UI, no auth, no write paths, no vector search, no agent
 framework. The orchestration loop is written out by hand so it can be read top to bottom.

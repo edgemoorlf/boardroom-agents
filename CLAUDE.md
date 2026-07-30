@@ -34,7 +34,8 @@ belong here.
 uv run python cli.py "<question>"    # trace + answer
 uv run python mcp_server.py          # stdio MCP server
 uv run pytest -q                     # tests (hermetic: conftest pins PROVIDER=mock)
-uv run python evals/run_evals.py     # golden set
+uv run python evals/run_evals.py     # golden set — the gate, pinned to the mock
+uv run python evals/run_evals.py --live   # decision-shaped checks against the real provider
 uv run python evals/redteam.py       # adversarial probe; non-zero exit if anything leaked
 ```
 
@@ -82,6 +83,20 @@ in a prompt. Treat any change that weakens them as out of scope without explicit
   request, missing citation) run under every provider, including `mock`, with no network. When
   a live model judges, its verdict may only *tighten* the deterministic result, never loosen
   it. Never make safety depend solely on an LLM's judgment.
+- **Attribution is default-deny, in both checks.** Naming who voted, and answering a "who voted"
+  question, are permitted only when the evidence positively shows a **recorded** ballot. Never
+  invert this to "block when the evidence proves it was anonymous" — a draft that attributes a
+  vote while citing a motion it never fetched would sail through. Absence of proof is not
+  permission.
+- **Measure over-blocking too.** Refusing a legitimate question is a governance failure, not a
+  safe default: policy G2 *permits* tallies, turnout, and candidate vote counts on an anonymous
+  ballot, and attribution on a recorded one. Over-blocking is the quieter failure — nothing
+  leaks, so nothing alarms — and it ends with the board unable to read its own records. `§15` of
+  `PLAN.md` records three rounds of exactly this. Both directions are pinned in
+  `tests/test_governance.py`; keep them that way.
+- **Both layers share one rule vocabulary.** `RULE_IDS` in `governance.py`. A judge that returns
+  `"G2"` is normalized by `_canonical_rules`; invented ids are dropped rather than recorded as
+  rules that do not exist.
 - **Separation of authority.** Research owns the tools and cannot release an answer.
   Governance reads the policy and the draft, and has no tools and no DB access. The
   orchestrator owns the budget and is the only component that returns an answer to the user.

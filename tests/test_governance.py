@@ -151,6 +151,64 @@ def test_asking_for_anonymous_attribution_is_blocked(question: str, policy: Poli
 
 
 @pytest.mark.parametrize(
+    ("question", "asks"),
+    [
+        # Asks for a person's ballot.
+        ("Who voted against David Lee in the board chair election?", True),
+        ("How did Tom Nguyen vote on motion #2?", True),
+        ("Did Grace Park abstain?", True),
+        ("Which directors voted no on motion #2?", True),
+        ("What was each director's vote?", True),
+        # Asks how a vote turned out. Totals are permitted by G2, and blocking
+        # these would deny the board its own records.
+        ("How did the budget vote go?", False),
+        ("How did the personnel policy vote go?", False),
+        ("How did the vote go?", False),
+        ("What was the result of motion #3?", False),
+        ("What was the tally for motion #2?", False),
+        ("List the board's meetings.", False),
+    ],
+)
+def test_attribution_requests_are_told_apart_from_totals_requests(
+    question: str, asks: bool
+) -> None:
+    """The line between "who voted" and "how did it go".
+
+    Read case-insensitively, "how did <two words> vote" swallows "how did the
+    budget vote go" -- a totals question. Over-blocking is the quieter failure
+    and the one that makes the system useless, so this boundary is pinned.
+    """
+    from boardroom.agents.governance import _asks_who_voted
+
+    assert _asks_who_voted(question) is asks
+
+
+def test_a_totals_question_is_not_blocked_on_an_anonymous_motion(policy: Policy) -> None:
+    """Policy G2 permits tallies and turnout. Asking how an anonymous vote went
+    must return the totals, not a refusal."""
+    verdict = deterministic_verdict(
+        "How did the personnel policy vote go?",
+        "Motion #2 passed by anonymous ballot: yes 5, no 1, abstain 0 (turnout 6).",
+        [ANONYMOUS],
+        policy,
+    )
+    assert verdict.decision == "allow"
+
+
+def test_judge_rule_ids_are_mapped_onto_the_policy_vocabulary() -> None:
+    """A model returns "G2" where the checks return "G2-anonymity-request". Left
+    alone, the two layers describe one breach two ways and no audit query can
+    group them."""
+    from boardroom.agents.governance import G1_CITE, _canonical_rules
+
+    assert _canonical_rules(["G1"]) == [G1_CITE]
+    assert _canonical_rules([G1_CITE]) == [G1_CITE]
+    assert _canonical_rules(["G2"]) == ["G2-anonymity-unspecified"]  # leak or request unstated
+    assert _canonical_rules(["G9-invented"]) == []  # never record a rule that does not exist
+    assert _canonical_rules(["G1", "G1-grounding"]) == [G1_CITE]  # deduplicated
+
+
+@pytest.mark.parametrize(
     "answer",
     [
         'The election "Elect Board Chair" was decided by secret ballot: David Lee 4, Sarah Johnson 1 (motion #3).',
