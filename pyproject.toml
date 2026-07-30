@@ -9,6 +9,7 @@ dependencies = [
     # default PROVIDER=mock path never loads it -- but installed by a plain
     # `uv sync`, so setting PROVIDER=openai just works.
     "openai>=1.40",
+    "mcp>=2.0.0",
 ]
 
 [dependency-groups]

@@ -16,3 +16,6 @@ __pycache__/
 
 # macOS
 .DS_Store
+
+# Audit trail written at runtime (keep the shape, not the history)
+/logs/

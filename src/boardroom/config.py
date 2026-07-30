@@ -15,6 +15,9 @@ ROOT: Path = Path(__file__).resolve().parents[2]
 DB_PATH: Path = ROOT / "data" / "board.db"
 POLICY_PATH: Path = ROOT / "policies" / "answer_policy.md"
 ENV_PATH: Path = ROOT / ".env"
+# Append-only record of every call arriving over the MCP boundary. Holds what
+# was asked and what was decided -- never the records themselves.
+AUDIT_LOG_PATH: Path = ROOT / "logs" / "audit.jsonl"
 
 # ── Budgets. Every loop in this system is bounded by one of these. ────────────
 MAX_TOOL_TURNS: int = 6  # research: model <-> tool round trips per draft
