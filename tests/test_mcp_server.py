@@ -118,7 +118,7 @@ def test_the_log_records_decisions_not_records(audit_log) -> None:
     mcp_server._guarded("get_motion_results", {"motionId": 1})
     mcp_server._guarded("get_meeting", {"id": 2})
     written = audit_log.read_text(encoding="utf-8")
-    for value in ("Tom Nguyen", "Grace Park", "David Lee", "Howard Street", "4,200,000"):
+    for value in ("Tom Nguyen", "Grace Park", "David Lee", "Riverside Avenue", "4,200,000"):
         assert value not in written
 
 
