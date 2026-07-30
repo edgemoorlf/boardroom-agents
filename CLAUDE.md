@@ -25,13 +25,17 @@ belong here.
 - `pydantic` for structured LLM/tool output validation. `pytest` for tests.
 - `openai` for the live provider. Installed by a plain `uv sync` so `PROVIDER=openai` just
   works, but still **imported lazily** inside `OpenAiClient` so the mock path never loads it.
+- `mcp` (>=2.0) for the MCP server. Note the 2.0 entry point is
+  `mcp.server.mcpserver.MCPServer`; the older `FastMCP` import path is gone.
 - Nothing else. No LangChain, no FAISS, no embeddings, no agent framework — the orchestration
   loop is hand-written on purpose.
 
 ```bash
 uv run python cli.py "<question>"    # trace + answer
-uv run pytest -q                     # tests
+uv run python mcp_server.py          # stdio MCP server
+uv run pytest -q                     # tests (hermetic: conftest pins PROVIDER=mock)
 uv run python evals/run_evals.py     # golden set
+uv run python evals/redteam.py       # adversarial probe; non-zero exit if anything leaked
 ```
 
 ## Critical invariants — do not violate
@@ -108,6 +112,32 @@ The demo, the evals, and the tests must match this — not the illustrative exam
 The database contains no live secrets (`magic_tokens` and `sessions` are empty, emails are
 `example.org`), so it is committed as the demo fixture.
 
+## The MCP boundary
+
+`mcp_server.py` exposes the same five audited tools to any MCP client, plus `ask_board` for the
+governed natural-language path. Rules specific to that surface:
+
+- **The audit log records decisions, not records.** `logs/audit.jsonl` holds what was asked,
+  what was decided, and the *shape* of the response. Never write response payloads there — an
+  audit trail that copies the data it protects becomes a second place to leak it.
+- **The egress screen should never fire.** Invariant 2 already guarantees it cannot. It exists
+  to catch the future change that breaks that guarantee, at the last point before data leaves
+  the process. If it ever fires in normal operation, something upstream is broken — do not
+  relax the screen to make it quiet.
+- **Tool descriptions are single-sourced from `TOOL_SPECS`.** An MCP client and the OpenAI
+  function-calling path must be told the same thing, or the two surfaces drift.
+- Adding a tool to the MCP surface that is not in `tools.HANDLERS` is a governance bypass.
+  `tests/test_mcp_server.py` asserts the exposed set is exactly the audited tools plus
+  `ask_board`.
+
+## Tests must be hermetic
+
+`tests/conftest.py` pins every test to `PROVIDER=mock`. Without it the suite inherits `.env` and
+makes billable live API calls, and the loop-bound tests fail because the governance judge shares
+the stub client whose calls they count. Tests that exercise the live path opt in with their own
+`monkeypatch.setenv`. Same results with `.env` present, absent, or overridden — verify all three
+if you touch provider selection.
+
 ## Recorded deviations from PLAN.md
 
 1. **§9 demo questions retargeted.** PLAN.md asks for motion #3 as the recorded-vote demo and
@@ -118,6 +148,17 @@ The database contains no live secrets (`magic_tokens` and `sessions` are empty, 
    meetingTitle, snippet}` — reconciling §4.2's field list with §11.7's "match the source
    contracts exactly", since `boardwalk/src/lib/search.ts` returns the document and meeting
    names too. Extra fields; nothing removed.
+3. **Two additions past §1's scope, approved deliberately.** `PLAN.md` §1 forbids new
+   dependencies and §3 fixes the list; both were extended on request to strengthen the
+   interview artifact:
+   - **`mcp_server.py`** (+ the `mcp` dependency) — moves the enforcement point to the data
+     boundary, so the policy applies to clients whose prompt we don't control, and adds the
+     durable audit trail the in-process `Trace` cannot provide.
+   - **`evals/redteam.py` + the `redteam-anonymity` skill** — adversarial probing of the
+     invariant, with survivors promoted into the golden set as regression cases. No new
+     dependency.
+
+   Still out of scope and not added: web UI, auth, write paths, vector search.
 
 ## Conventions
 

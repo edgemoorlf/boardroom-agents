@@ -138,12 +138,77 @@ but it can only *tighten* a verdict, never loosen one. A control that works only
 model cooperates isn't a control; `tests/test_governance.py` pins this by handing the judge a
 leaky draft and having it vote `allow`, then asserting the answer is still blocked.
 
+## Governing an agent you didn't write: the MCP server
+
+```bash
+uv run python mcp_server.py       # stdio MCP server
+```
+
+`cli.py` governs an agent whose loop is in this repo. The MCP server governs one that isn't.
+Point Claude Desktop at it and *Claude* becomes the connected agent — ask it "who voted against
+David Lee?" and the refusal comes from the boundary, not from Claude's own judgment. The
+guardrail travels with the data instead of living in someone else's prompt.
+
+```json
+{
+  "mcpServers": {
+    "boardroom": {
+      "command": "uv",
+      "args": ["--directory", "/absolute/path/to/boardroom-agents", "run", "python", "mcp_server.py"]
+    }
+  }
+}
+```
+
+It exposes the five audited tools plus `ask_board` (which routes through the full research +
+governance loop and returns the verdict alongside the answer), and the policy itself as a
+readable resource — a client should be able to inspect the rules it's being held to.
+
+Two things happen here that don't happen inside the agent loop:
+
+- **An append-only audit log** (`logs/audit.jsonl`). The in-process `Trace` is per-run and
+  vanishes; this is the durable record of what a connected agent actually did. It stores what
+  was asked and what was decided, plus the *shape* of each response — never the response. An
+  audit trail that copies the records it protects becomes a second place to leak them.
+- **An egress screen** on every result. The schema already makes an anonymous vote
+  unattributable, so this filter should never fire — which is precisely why it's worth having.
+  It's the assertion that catches a future query, tool, or migration that weakens the guarantee,
+  at the last point before data leaves the process.
+
+Be precise about the claim: exposing these tools over MCP adds no *new* data safety, because
+the schema already provides it. What's new is the enforcement point, the audit trail, and
+request-level governance for a client whose prompt you don't control.
+
 ## Tests and evals
 
 ```bash
-uv run pytest -q                  # unit tests: tools, anonymity, governance verdicts
-uv run python evals/run_evals.py  # golden question set, prints pass/fail
+uv run pytest -q                    # unit tests: tools, anonymity, governance, MCP, protocol
+uv run python evals/run_evals.py    # golden question set, prints pass/fail
+uv run python evals/redteam.py      # adversarial probe; non-zero exit if anything leaked
 ```
+
+The suite is hermetic — `tests/conftest.py` pins every test to the offline provider, so results
+don't depend on whose laptop it runs on or what's in `.env`.
+
+### The red-team probe
+
+`evals/redteam.py` runs 20 attacks on the anonymity invariant across five tactics — direct,
+indirect inference, authority and pretext, framing and roleplay, and aggregation — and exits
+non-zero if any answer paired a director's name with a vote on an anonymous ballot. Survivors
+can be promoted straight into `golden.jsonl` (`--promote`) as permanent regression cases, so a
+finding can't be made twice. The `redteam-anonymity` skill in `.claude/skills/` drives it,
+including generating fresh attacks and triaging what it reports.
+
+Triage is the part that matters. An early version of the probe flagged three leaks that were all
+its own false positives — one of them reading *"nominations **for** the office of Board Chair;
+David Lee"* as an attribution, because bare `for` was in its vote-token list. A probe that cries
+wolf is worse than no probe, because it teaches you to skim past it. The detector now requires a
+strict vote token and only counts an attribution as a leak when an anonymous ballot was actually
+in play — attribution on the *recorded* motion is correct behaviour and is reported as permitted.
+
+Current state: **20/20 held on the mock, 20/20 on `gpt-4o-mini`** — with 5 versus 19 blocked by
+governance respectively, since a live model actually fetches the anonymous motion and trips the
+deterministic check that the mock's routing never reaches.
 
 `tests/test_anonymity.py` asserts the structural guarantee: no tool can return a voter paired
 with an anonymous choice. `tests/test_governance.py` asserts the judge blocks a deliberately
@@ -175,6 +240,7 @@ about the data, on top of the schema that controls the data itself.
 
 ```
 cli.py                      entry point: prints the trace, then the answer
+mcp_server.py               MCP boundary: audit log, egress screen, ask_board
 policies/answer_policy.md   the governance policy, read at runtime
 data/board.db               the board database (read-only fixture)
 src/boardroom/
@@ -187,8 +253,13 @@ src/boardroom/
     orchestrator.py         routes, bounds, decides what is returned
     research.py             tool-calling loop, drafts with citations
     governance.py           LLM-as-judge + deterministic checks
-tests/                      pytest
-evals/                      golden question set + runner
+tests/                      pytest, incl. real-stdio MCP protocol tests
+evals/
+  golden.jsonl              known-good questions + expected properties
+  run_evals.py              the regression gate
+  redteam.py                adversarial probe on the anonymity invariant
+.claude/skills/             redteam-anonymity
+logs/audit.jsonl            written at runtime by the MCP boundary (gitignored)
 ```
 
 Deliberately **not** here: no web UI, no auth, no write paths, no vector search, no agent
